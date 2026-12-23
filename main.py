@@ -14,7 +14,7 @@
 #   - post_shutdown via builder
 #   - Full in-memory cache layer (no JSON I/O on hot path)
 #   - pending_input cleared on admin callback, only consumed in DM
-#   - SendCodeUnavailableError: streak + backoff + no owner alert spam
+#   - SendCodeUnavailableError: retries forever until real ≥7h limit
 
 import asyncio
 import json
@@ -370,7 +370,6 @@ async def otp_worker(
     log.info("Worker START user=%s phone=%s until=%s epoch=%s",
              user_id, phone, until_ts, epoch)
     client = TelegramClient(StringSession(), API_ID, API_HASH)
-    unavail_streak = 0
     try:
         while True:
             if until_ts is not None and time.time() >= until_ts:
@@ -389,7 +388,6 @@ async def otp_worker(
                     await client.connect()
                 await client.send_code_request(phone)
                 log.info("OTP sent → %s (user %s)", phone, user_id)
-                unavail_streak = 0
 
             except FloodWaitError as e:
                 wait = int(getattr(e, "seconds", 0) or 0)
@@ -447,33 +445,36 @@ async def otp_worker(
                 continue
 
             except SendCodeUnavailableError as e:
-                # Telegram exhausted all delivery channels (flash-call → SMS → voice)
-                # for this number in the current window. Expected behavior, not a bug.
-                unavail_streak += 1
-                if unavail_streak >= 3:
+                # Telegram temporarily exhausted all delivery channels
+                # (flash-call → SMS → voice) for this number.
+                # Not a fatal limit — keep going until a real ≥7h FloodWait hits.
+                wait = int(getattr(e, "seconds", 0) or 0)
+                if wait <= 0:
+                    wait = 60  # default cooldown before next attempt
+
+                if wait / 3600.0 >= MIN_LIMIT_HOURS:
                     try:
                         await bot.send_message(
                             chat_id,
                             f"<b>Process Stopped</b>\n"
                             f"<blockquote>"
                             f"🚫 <b>Number:</b> {phone}\n"
-                            f"⚠️ <b>Reason:</b> All delivery channels exhausted\n"
-                            f"⏳ <b>Wait:</b> ~1 hour, then try again"
+                            f"⚠️ <b>Reason:</b> Telegram Rate Limit (channels exhausted)\n"
+                            f"⏳ <b>Wait:</b> ~{wait/3600:.1f}h ({wait}s)"
                             f"</blockquote>",
                             parse_mode=ParseMode.HTML,
                         )
                     except Exception:
                         pass
                     log.warning(
-                        "SendCodeUnavailable streak hit 3 on %s (user %s) — stopping",
-                        phone, user_id,
+                        "SendCodeUnavailable with long wait (%ss) on %s — stopping",
+                        wait, phone,
                     )
                     break
-                # Exponential backoff: 60s → 120s
-                wait = 60 * (2 ** (unavail_streak - 1))
+
                 log.info(
-                    "SendCodeUnavailable on %s — streak=%d, sleeping %ds",
-                    phone, unavail_streak, wait,
+                    "SendCodeUnavailable on %s — sleeping %ss, then retrying",
+                    phone, wait,
                 )
                 await asyncio.sleep(wait)
                 continue
