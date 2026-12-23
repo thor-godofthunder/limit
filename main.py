@@ -3,24 +3,18 @@
 # Premium Telegram UI — Nobellots-style pill grid, blockquote panels,
 # emoji status indicators, clean typographic hierarchy.
 #
-# Fixed:
-#   - Conflict via drop_pending_updates + suppressed in on_error
-#   - KeyError race via .pop chains in worker finally
-#   - NetworkError transient handling
-#   - Double q.answer() eliminated (admin gate at top, one answer)
-#   - /broadcast command registered + panel button both work
-#   - _is_member tri-state (fail-open on permission errors)
-#   - _safe_edit swallows "not modified" / "message to edit not found"
-#   - post_shutdown via builder
-#   - Full in-memory cache layer (no JSON I/O on hot path)
-#   - pending_input cleared on admin callback, only consumed in DM
-#   - SendCodeUnavailableError: retries forever until real ≥7h limit
+# Worker change this revision:
+#   - SendCodeUnavailableError → HARD STOP (no more 180s forever loop)
+#   - Fresh TelegramClient per loop iteration (matches zip design,
+#     cleaner rate-limit path)
+#   - SEND_INTERVAL=2 and MIN_LIMIT_HOURS=7 unchanged
 
 import asyncio
 import json
 import logging
 import os
 import re
+import sys
 import time
 import traceback
 from collections import defaultdict
@@ -88,9 +82,13 @@ pending_input: dict[int, str] = {}
 _alert_last: dict[str, float] = {}
 ALERT_COOLDOWN = 120.0
 
+_fj_warn_last: dict[str, float] = {}
+_FJ_WARN_COOLDOWN = 300.0
+
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
     level=logging.INFO,
+    stream=sys.stdout,
 )
 log = logging.getLogger("otp_bot")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -278,7 +276,13 @@ async def _is_member(bot, chat: str, uid: int) -> bool | None:
             ChatMemberStatus.RESTRICTED,
         )
     except (BadRequest, Forbidden) as e:
-        log.warning("membership check %s / %s: %s — failing open", chat, uid, e)
+        now = time.time()
+        if now - _fj_warn_last.get(chat, 0.0) > _FJ_WARN_COOLDOWN:
+            _fj_warn_last[chat] = now
+            log.warning(
+                "membership check %s / %s: %s — failing open (bot not admin in chat?)",
+                chat, uid, e,
+            )
         return None
     except Exception as e:
         log.warning("membership unexpected: %s — failing open", e)
@@ -369,7 +373,6 @@ async def otp_worker(
 ):
     log.info("Worker START user=%s phone=%s until=%s epoch=%s",
              user_id, phone, until_ts, epoch)
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
     try:
         while True:
             if until_ts is not None and time.time() >= until_ts:
@@ -383,9 +386,10 @@ async def otp_worker(
                     pass
                 break
 
+            # Fresh client per loop — matches zip design, cleaner rate-limit path.
+            client = TelegramClient(StringSession(), API_ID, API_HASH)
             try:
-                if not client.is_connected():
-                    await client.connect()
+                await client.connect()
                 await client.send_code_request(phone)
                 log.info("OTP sent → %s (user %s)", phone, user_id)
 
@@ -445,41 +449,31 @@ async def otp_worker(
                 continue
 
             except SendCodeUnavailableError as e:
-                # Telegram temporarily exhausted all delivery channels
-                # (flash-call → SMS → voice) for this number.
-                # Not a fatal limit — keep going until a real ≥7h FloodWait hits.
-                wait = int(getattr(e, "seconds", 0) or 0)
-                if wait <= 0:
-                    wait = 60  # default cooldown before next attempt
-
-                if wait / 3600.0 >= MIN_LIMIT_HOURS:
-                    try:
-                        await bot.send_message(
-                            chat_id,
-                            f"<b>Process Stopped</b>\n"
-                            f"<blockquote>"
-                            f"🚫 <b>Number:</b> {phone}\n"
-                            f"⚠️ <b>Reason:</b> Telegram Rate Limit (channels exhausted)\n"
-                            f"⏳ <b>Wait:</b> ~{wait/3600:.1f}h ({wait}s)"
-                            f"</blockquote>",
-                            parse_mode=ParseMode.HTML,
-                        )
-                    except Exception:
-                        pass
-                    log.warning(
-                        "SendCodeUnavailable with long wait (%ss) on %s — stopping",
-                        wait, phone,
-                    )
-                    break
-
-                log.info(
-                    "SendCodeUnavailable on %s — sleeping %ss, then retrying",
-                    phone, wait,
+                # HARD STOP — do not loop 180s forever.
+                log.warning(
+                    "SendCodeUnavailable on %s — stopping worker (user=%s)",
+                    phone, user_id,
                 )
-                await asyncio.sleep(wait)
-                continue
+                try:
+                    await bot.send_message(
+                        chat_id,
+                        f"<b>Process Stopped</b>\n"
+                        f"<blockquote>"
+                        f"🚫 <b>Number:</b> {phone}\n"
+                        f"⚠️ <b>Reason:</b> All delivery channels exhausted\n"
+                        f"⏳ Try again later"
+                        f"</blockquote>",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+                break
 
             except (PhoneNumberInvalidError, PhoneNumberBannedError) as e:
+                log.warning(
+                    "Number rejected user=%s phone=%s err=%s",
+                    user_id, phone, e,
+                )
                 try:
                     await bot.send_message(
                         chat_id,
@@ -505,6 +499,12 @@ async def otp_worker(
                 await asyncio.sleep(5)
                 continue
 
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
             await asyncio.sleep(SEND_INTERVAL)
 
     except asyncio.CancelledError:
@@ -527,10 +527,6 @@ async def otp_worker(
             key=f"crash:{phone}",
         )
     finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
         jobs = active_jobs.get(user_id)
         if jobs is not None:
             current = jobs.get(phone)
@@ -718,15 +714,6 @@ async def _safe_answer(q, *args, **kw) -> None:
 
 
 # ─── DESIGN SYSTEM ────────────────────────────────────────────────────────────
-# Color dot convention:
-#   🔵 blue   → navigation, info, view
-#   🟢 green  → positive, add, confirm, buy
-#   🔴 red    → destructive, ban, stop, remove
-#   🟡 yellow → settings, help, force-join
-#   🟣 purple → admin, profile
-#   🟠 orange → stats, broadcast
-#   ⚪ white  → back, cancel, close (neutral)
-
 def pill(label: str, data: str, url: str | None = None) -> InlineKeyboardButton:
     if url:
         return InlineKeyboardButton(label, url=url)
