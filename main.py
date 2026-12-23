@@ -1,18 +1,7 @@
 # language: Python, file: main.py, runtime: Python 3.10+
 #
-# Env: BOT_TOKEN / API_ID / API_HASH / OWNER_IDS / OWNER_USERNAME
-#
-# Fixed:
-#   - Conflict via drop_pending_updates + suppressed in on_error
-#   - KeyError race via .pop chains in worker finally
-#   - NetworkError transient handling
-#   - Double q.answer() eliminated (admin gate at top, one answer)
-#   - /broadcast command registered + panel button both work
-#   - _is_member tri-state (fail-open on permission errors)
-#   - _safe_edit swallows "not modified" / "message to edit not found"
-#   - post_shutdown via builder
-#   - Full in-memory cache layer (no JSON I/O on hot path)
-#   - pending_input cleared on admin callback, only consumed in DM
+# Custom keyboard markup: persistent ReplyKeyboard bottom bar + colored pill
+# InlineKeyboardMarkup menus (colored dot accents + rounded 2-col/full-width layout).
 
 import asyncio
 import json
@@ -26,7 +15,13 @@ from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 from telegram.constants import ChatMemberStatus
 from telegram.error import BadRequest, Conflict, Forbidden, NetworkError
 from telegram.ext import (
@@ -129,7 +124,7 @@ def _mutate(fn):
     _refresh_caches()
 
 
-# ─── CACHE LAYER (hot path — no disk I/O) ─────────────────────────────────────
+# ─── CACHE LAYER ──────────────────────────────────────────────────────────────
 _known_cache: set[int] = set()
 _bans_cache: set[int] = set()
 _access_cache: dict[str, float] = {}
@@ -259,7 +254,7 @@ async def _is_member(bot, chat: str, uid: int) -> bool | None:
     """
     True  = confirmed member
     False = confirmed NOT a member
-    None  = cannot check (bot lacks permission / chat unreachable) → fail-open
+    None  = cannot check → fail-open
     """
     if not chat:
         return True
@@ -289,7 +284,7 @@ async def check_force_join(bot, uid: int) -> tuple[bool, str, InlineKeyboardMark
         return True, "", None
 
     missing = []
-    buttons = []
+    rows = []
 
     if ch:
         m = await _is_member(bot, ch, uid)
@@ -297,7 +292,7 @@ async def check_force_join(bot, uid: int) -> tuple[bool, str, InlineKeyboardMark
             missing.append("channel")
             link = _join_link(ch)
             if link:
-                buttons.append([InlineKeyboardButton("📢 Join Channel", url=link)])
+                rows.append([InlineKeyboardButton("🟢 📢 Join Channel", url=link)])
 
     if grp:
         m = await _is_member(bot, grp, uid)
@@ -305,13 +300,14 @@ async def check_force_join(bot, uid: int) -> tuple[bool, str, InlineKeyboardMark
             missing.append("group")
             link = _join_link(grp)
             if link:
-                buttons.append([InlineKeyboardButton("👥 Join Group", url=link)])
+                rows.append([InlineKeyboardButton("🟢 👥 Join Group", url=link)])
 
     if not missing:
         return True, "", None
 
+    rows.append([InlineKeyboardButton("🔵 🔄 I've Joined — Recheck", callback_data="fj:recheck")])
     text = "⚠️ You must join the required " + " + ".join(missing) + " first."
-    return False, text, (InlineKeyboardMarkup(buttons) if buttons else None)
+    return False, text, InlineKeyboardMarkup(rows)
 
 
 # ─── PHONE HELPERS ────────────────────────────────────────────────────────────
@@ -626,61 +622,119 @@ async def _safe_answer(q, *args, **kw) -> None:
         raise
 
 
-# ─── KEYBOARDS ────────────────────────────────────────────────────────────────
-def kb_main(uid: int) -> InlineKeyboardMarkup:
+# ─── CUSTOM KEYBOARDS ─────────────────────────────────────────────────────────
+BTN_MENU = "🟢 📱 Menu"
+BTN_STATUS = "🔵 📊 Status"
+BTN_ADMIN = "🟣 🛠 Admin"
+BTN_HELP = "🟡 ❓ Help"
+BTN_STOP = "🔴 🛑 Stop All"
+
+REPLY_ACTIONS = {
+    BTN_MENU: "menu",
+    BTN_STATUS: "status",
+    BTN_ADMIN: "admin",
+    BTN_HELP: "help",
+    BTN_STOP: "stop",
+}
+
+
+def kb_reply_main(uid: int) -> ReplyKeyboardMarkup:
+    """Persistent custom bottom keyboard, pill-style rows."""
     rows = [
-        [InlineKeyboardButton("📱 How to Use", callback_data="menu:help")],
-        [InlineKeyboardButton("📊 My Status", callback_data="menu:status")],
+        [KeyboardButton(BTN_MENU), KeyboardButton(BTN_STATUS)],
     ]
     if is_owner(uid):
-        rows.append([InlineKeyboardButton("🛠 Admin Panel", callback_data="admin:panel")])
+        rows.append([KeyboardButton(BTN_ADMIN), KeyboardButton(BTN_HELP)])
+    else:
+        rows.append([KeyboardButton(BTN_HELP)])
+    rows.append([KeyboardButton(BTN_STOP)])
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        is_persistent=True,
+        one_time_keyboard=False,
+        input_field_placeholder="Send number or tap a button…",
+    )
+
+
+def kb_main(uid: int) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton("🔵 📱 How to Use", callback_data="menu:help"),
+            InlineKeyboardButton("🟠 📊 My Status", callback_data="menu:status"),
+        ],
+    ]
+    if is_owner(uid):
+        rows.append([InlineKeyboardButton("🟣 🛠 Admin Panel", callback_data="admin:panel")])
+    rows.append([InlineKeyboardButton("⚪ ✖️ Close", callback_data="menu:close")])
     return InlineKeyboardMarkup(rows)
 
 
 def kb_admin_panel() -> InlineKeyboardMarkup:
+    open_label = "🔴 🔒 Lock Bot" if is_open_mode() else "🟢 🔓 Open Bot"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👥 Users", callback_data="admin:users"),
-         InlineKeyboardButton("🚫 Bans", callback_data="admin:bans")],
-        [InlineKeyboardButton("🔓 Open / 🔒 Lock", callback_data="admin:open_toggle"),
-         InlineKeyboardButton("📢 Force Join", callback_data="admin:force")],
-        [InlineKeyboardButton("📊 Stats", callback_data="admin:stats"),
-         InlineKeyboardButton("📣 Broadcast", callback_data="admin:broadcast")],
-        [InlineKeyboardButton("◀️ Back", callback_data="menu:main")],
+        [
+            InlineKeyboardButton("🟣 👥 Users", callback_data="admin:users"),
+            InlineKeyboardButton("🔴 🚫 Bans", callback_data="admin:bans"),
+        ],
+        [
+            InlineKeyboardButton(open_label, callback_data="admin:open_toggle"),
+            InlineKeyboardButton("🟡 📢 Force Join", callback_data="admin:force"),
+        ],
+        [
+            InlineKeyboardButton("🟠 📊 Stats", callback_data="admin:stats"),
+            InlineKeyboardButton("🟠 📣 Broadcast", callback_data="admin:broadcast"),
+        ],
+        [InlineKeyboardButton("⚪ ◀️ Back", callback_data="menu:main")],
     ])
 
 
 def kb_users() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Add User", callback_data="admin:adduser"),
-         InlineKeyboardButton("➖ Remove User", callback_data="admin:removeuser")],
-        [InlineKeyboardButton("📋 List Accessed", callback_data="admin:list_access"),
-         InlineKeyboardButton("🔄 Refresh", callback_data="admin:list_access")],
-        [InlineKeyboardButton("◀️ Back", callback_data="admin:panel")],
+        [
+            InlineKeyboardButton("🟢 ➕ Add User", callback_data="admin:adduser"),
+            InlineKeyboardButton("🔴 ➖ Remove User", callback_data="admin:removeuser"),
+        ],
+        [
+            InlineKeyboardButton("🔵 📋 List Accessed", callback_data="admin:list_access"),
+            InlineKeyboardButton("🔵 🔄 Refresh", callback_data="admin:list_access"),
+        ],
+        [InlineKeyboardButton("⚪ ◀️ Back", callback_data="admin:panel")],
     ])
 
 
 def kb_bans() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚫 Ban User", callback_data="admin:ban"),
-         InlineKeyboardButton("✅ Unban User", callback_data="admin:unban")],
-        [InlineKeyboardButton("📋 List Banned", callback_data="admin:list_bans")],
-        [InlineKeyboardButton("◀️ Back", callback_data="admin:panel")],
+        [
+            InlineKeyboardButton("🔴 🚫 Ban User", callback_data="admin:ban"),
+            InlineKeyboardButton("🟢 ✅ Unban User", callback_data="admin:unban"),
+        ],
+        [InlineKeyboardButton("🔵 📋 List Banned", callback_data="admin:list_bans")],
+        [InlineKeyboardButton("⚪ ◀️ Back", callback_data="admin:panel")],
     ])
 
 
 def kb_force() -> InlineKeyboardMarkup:
     enabled, ch, grp = force_join_config()
-    state = "🟢 ON" if enabled else "🔴 OFF"
+    toggle_label = "🔴 Turn OFF Force Join" if enabled else "🟢 Turn ON Force Join"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"Toggle Force Join: {state}", callback_data="admin:force_toggle")],
-        [InlineKeyboardButton("📢 Set Channel", callback_data="admin:setchannel"),
-         InlineKeyboardButton("👥 Set Group", callback_data="admin:setgroup")],
-        [InlineKeyboardButton("🧹 Clear Both", callback_data="admin:force_clear")],
-        [InlineKeyboardButton("◀️ Back", callback_data="admin:panel")],
+        [InlineKeyboardButton(toggle_label, callback_data="admin:force_toggle")],
+        [
+            InlineKeyboardButton("🔵 📢 Set Channel", callback_data="admin:setchannel"),
+            InlineKeyboardButton("🔵 👥 Set Group", callback_data="admin:setgroup"),
+        ],
+        [InlineKeyboardButton("🔴 🧹 Clear Both", callback_data="admin:force_clear")],
+        [InlineKeyboardButton("⚪ ◀️ Back", callback_data="admin:panel")],
     ])
 
 
-# ─── HELP TEXT ────────────────────────────────────────────────────────────────
+def kb_cancel(cb: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔴 ✖️ Cancel", callback_data=cb)]
+    ])
+
+
+# ─── HELP / STATUS TEXT ───────────────────────────────────────────────────────
 HELP_TEXT = (
     "👋 Welcome to the OTP Bot.\n\n"
     "Sends OTPs to phone number(s) every 2 seconds until a long rate-limit hits.\n\n"
@@ -703,13 +757,74 @@ HELP_TEXT = (
 )
 
 
+def _status_tag(uid: int) -> str:
+    left = access_days_left(uid)
+    if is_owner(uid):
+        return "👑 Owner"
+    if is_banned(uid):
+        return "🚫 Banned"
+    if left == -1:
+        return "♾ Forever access"
+    if left > 0:
+        return f"✅ Access: {left:.1f} day(s) left"
+    if is_open_mode():
+        return "🌐 Open mode (force-join may apply)"
+    return "🔒 No access"
+
+
+def _admin_panel_text() -> str:
+    enabled, ch, grp = force_join_config()
+    return (
+        f"🛠 Admin Panel\n\n"
+        f"🌐 Open mode: {'🟢 ON' if is_open_mode() else '🔴 OFF'}\n"
+        f"📢 Force join: {'🟢 ON' if enabled else '🔴 OFF'}\n"
+        f"  • Channel: {ch or '(none)'}\n"
+        f"  • Group: {grp or '(none)'}"
+    )
+
+
+# ─── REPLY KEYBOARD NAV ───────────────────────────────────────────────────────
+async def _handle_reply_nav(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str):
+    uid = update.effective_user.id
+
+    if action in ("menu", "help"):
+        if not await gate(update, context):
+            return
+        await update.message.reply_text(HELP_TEXT, reply_markup=kb_main(uid))
+        return
+
+    if action == "status":
+        if not await gate(update, context):
+            return
+        await update.message.reply_text(
+            f"📊 My Status\n\nUser ID: {uid}\n{_status_tag(uid)}",
+            reply_markup=kb_main(uid),
+        )
+        return
+
+    if action == "admin":
+        if not is_owner(uid):
+            await update.message.reply_text("🚫 Admin only.")
+            return
+        await update.message.reply_text(_admin_panel_text(), reply_markup=kb_admin_panel())
+        return
+
+    if action == "stop":
+        if not await gate(update, context):
+            return
+        reply = await stop_jobs(uid, None)
+        await update.message.reply_text(reply)
+        return
+
+
 # ─── USER HANDLERS ────────────────────────────────────────────────────────────
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     add_known_user(uid)
     if not await gate(update, context):
         return
-    await update.message.reply_text(HELP_TEXT, reply_markup=kb_main(uid))
+    await update.message.reply_text(HELP_TEXT, reply_markup=kb_reply_main(uid))
+    await update.message.reply_text("📋 Quick Actions", reply_markup=kb_main(uid))
 
 
 async def cmd_spam(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -819,19 +934,11 @@ async def cmd_unschedule(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(reply)
 
 
-# ─── ADMIN COMMANDS (fallback — panel is primary) ─────────────────────────────
+# ─── ADMIN COMMANDS ───────────────────────────────────────────────────────────
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update.effective_user.id):
         return
-    enabled, ch, grp = force_join_config()
-    await update.message.reply_text(
-        f"🛠 Admin Panel\n\n"
-        f"Open mode: {'🟢 ON' if is_open_mode() else '🔴 OFF'}\n"
-        f"Force join: {'🟢 ON' if enabled else '🔴 OFF'}\n"
-        f"Channel: {ch or '(none)'}\n"
-        f"Group: {grp or '(none)'}",
-        reply_markup=kb_admin_panel(),
-    )
+    await update.message.reply_text(_admin_panel_text(), reply_markup=kb_admin_panel())
 
 
 async def cmd_adduser(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -958,59 +1065,49 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     is_admin_cb = data.startswith("admin:")
 
-    # admin gate — before the general answer
     if is_admin_cb and not is_owner(uid):
         await _safe_answer(q, "Admin only.", show_alert=True)
         return
 
-    # single answer for everyone else
     await _safe_answer(q)
-
-    # clear stale pending input for any admin button
-    if is_admin_cb:
-        pending_input.pop(uid, None)
+    pending_input.pop(uid, None)
 
     # ─── USER MENU ───
-    if data == "menu:main":
+    if data == "menu:main" or data == "menu:help":
         await _safe_edit(q, HELP_TEXT, reply_markup=kb_main(uid))
         return
-    if data == "menu:help":
-        await _safe_edit(q, HELP_TEXT, reply_markup=kb_main(uid))
+
+    if data == "menu:close":
+        try:
+            await q.message.delete()
+        except Exception:
+            await _safe_edit(q, "✖️ Closed.", reply_markup=kb_main(uid))
         return
+
     if data == "menu:status":
-        left = access_days_left(uid)
-        if is_owner(uid):
-            tag = "👑 Owner"
-        elif is_banned(uid):
-            tag = "🚫 Banned"
-        elif left == -1:
-            tag = "♾ Forever access"
-        elif left > 0:
-            tag = f"✅ Access: {left:.1f} day(s) left"
-        elif is_open_mode():
-            tag = "🌐 Open mode (force-join may apply)"
-        else:
-            tag = "🔒 No access"
         await _safe_edit(
             q,
-            f"📊 My Status\n\nUser ID: <code>{uid}</code>\n{tag}",
+            f"📊 My Status\n\nUser ID: <code>{uid}</code>\n{_status_tag(uid)}",
             parse_mode="HTML",
             reply_markup=kb_main(uid),
         )
         return
 
+    if data == "fj:recheck":
+        ok, msg, markup = await check_force_join(context.bot, uid)
+        if ok:
+            await _safe_edit(
+                q,
+                "✅ Verified! You can use the bot now.\n\nSend a phone number or open the menu.",
+                reply_markup=kb_main(uid),
+            )
+        else:
+            await _safe_edit(q, msg, reply_markup=markup)
+        return
+
     # ─── ADMIN PANEL ───
     if data == "admin:panel":
-        enabled, ch, grp = force_join_config()
-        await _safe_edit(
-            q,
-            f"🛠 Admin Panel\n\n"
-            f"Open mode: {'🟢 ON' if is_open_mode() else '🔴 OFF'}\n"
-            f"Force join: {'🟢 ON' if enabled else '🔴 OFF'}\n"
-            f"Channel: {ch or '(none)'}\n"
-            f"Group: {grp or '(none)'}",
-            reply_markup=kb_admin_panel(),
-        )
+        await _safe_edit(q, _admin_panel_text(), reply_markup=kb_admin_panel())
         return
 
     if data == "admin:users":
@@ -1023,16 +1120,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "admin:open_toggle":
         _mutate(lambda d: d.__setitem__("open_mode", not bool(d.get("open_mode", False))))
-        enabled, ch, grp = force_join_config()
-        await _safe_edit(
-            q,
-            f"🛠 Admin Panel\n\n"
-            f"Open mode: {'🟢 ON' if is_open_mode() else '🔴 OFF'}\n"
-            f"Force join: {'🟢 ON' if enabled else '🔴 OFF'}\n"
-            f"Channel: {ch or '(none)'}\n"
-            f"Group: {grp or '(none)'}",
-            reply_markup=kb_admin_panel(),
-        )
+        await _safe_edit(q, _admin_panel_text(), reply_markup=kb_admin_panel())
         return
 
     if data == "admin:force":
@@ -1060,7 +1148,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q,
             "📢 Send the channel username, link, or numeric ID.\n"
             "Example: @mychannel  |  https://t.me/mychannel  |  -1001234567890",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:force")]]),
+            reply_markup=kb_cancel("admin:force"),
         )
         return
 
@@ -1070,7 +1158,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q,
             "👥 Send the group username, link, or numeric ID.\n"
             "Example: @mygroup  |  https://t.me/mygroup  |  -1009876543210",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:force")]]),
+            reply_markup=kb_cancel("admin:force"),
         )
         return
 
@@ -1082,7 +1170,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Example: <code>8109124417 30</code>\n"
             "Or for forever: <code>8109124417 forever</code>",
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:users")]]),
+            reply_markup=kb_cancel("admin:users"),
         )
         return
 
@@ -1091,7 +1179,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_edit(
             q,
             "➖ Send the user ID to remove access:",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:users")]]),
+            reply_markup=kb_cancel("admin:users"),
         )
         return
 
@@ -1100,7 +1188,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_edit(
             q,
             "🚫 Send the user ID to ban:",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:bans")]]),
+            reply_markup=kb_cancel("admin:bans"),
         )
         return
 
@@ -1109,7 +1197,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_edit(
             q,
             "✅ Send the user ID to unban:",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:bans")]]),
+            reply_markup=kb_cancel("admin:bans"),
         )
         return
 
@@ -1166,7 +1254,7 @@ async def cb_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             q,
             "📣 Send the message text to broadcast to all known users + accessed users.\n"
             "(Reply to a message with /broadcast works too.)",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="admin:panel")]]),
+            reply_markup=kb_cancel("admin:panel"),
         )
         return
 
@@ -1178,14 +1266,22 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not text:
         return
 
-    # pending admin input → only in private chat
+    # 1) custom reply-keyboard navigation (private only)
+    if update.effective_chat.type == "private":
+        reply_action = REPLY_ACTIONS.get(text)
+        if reply_action:
+            pending_input.pop(uid, None)
+            await _handle_reply_nav(update, context, reply_action)
+            return
+
+    # 2) pending admin input (private only)
     action = pending_input.get(uid)
     if action and is_owner(uid) and update.effective_chat.type == "private":
         pending_input.pop(uid, None)
         await _handle_pending(update, context, action, text)
         return
 
-    # plain phone numbers in private chat
+    # 3) plain phone numbers in private chat
     if update.effective_chat.type != "private":
         return
     if not await gate(update, context):
@@ -1335,6 +1431,7 @@ def main():
     )
 
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("menu", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("spam", cmd_spam))
     app.add_handler(CommandHandler("stop", cmd_stop))
